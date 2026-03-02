@@ -1,14 +1,25 @@
 #!/usr/bin/env python3
 """
-defendcheck.py - Tier-1 blue team starter suite (Linux)
+defendcheck.py - Tier-1 blue team starter suite (Linux) + Baseline Compare
 
 Features:
 - System info (OS, kernel, uptime)
-- Firewall status (ufw / firewalld, plus best-effort fallback)
-- Users/privilege checks (UID 0, sudo/wheel members)
+- Firewall status (ufw / firewalld, plus fallback)
+- Users/privilege checks (UID 0, sudo/wheel members, empty-password users if root)
 - Listening ports & processes (ss -tulpen)
 - Auth log triage (failed logins, ssh failures, sudo usage, useradd)
 - Terminal summary + JSON report
+- Baseline compare mode (see what's changed since last run)
+
+Usage examples:
+  python3 defendcheck.py --summary --json report.json
+  sudo python3 defendcheck.py --summary --json report.json --since 24h
+
+  # Create baseline (known good)
+  sudo python3 defendcheck.py --summary --save-baseline baseline.json
+
+  # Compare against baseline
+  sudo python3 defendcheck.py --summary --baseline baseline.json --json report.json
 """
 
 from __future__ import annotations
@@ -33,11 +44,9 @@ from typing import Any, Dict, List, Optional, Tuple
 # ----------------------------
 
 def now_iso_local() -> str:
-    # Use local time with offset
     return dt.datetime.now().astimezone().isoformat(timespec="seconds")
 
 def run_cmd(cmd: List[str], timeout: int = 10) -> Tuple[int, str, str]:
-    """Run a command safely. Returns (returncode, stdout, stderr)."""
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
         return p.returncode, (p.stdout or "").strip(), (p.stderr or "").strip()
@@ -49,7 +58,6 @@ def run_cmd(cmd: List[str], timeout: int = 10) -> Tuple[int, str, str]:
         return 1, "", f"error: {e}"
 
 def read_text(path: Path, max_bytes: int = 2_000_000) -> str:
-    """Read small-ish text file safely."""
     with path.open("r", errors="replace") as f:
         return f.read(max_bytes)
 
@@ -58,9 +66,6 @@ def can_read(path: Path) -> bool:
         return path.exists() and os.access(path, os.R_OK)
     except Exception:
         return False
-
-def human_bool(x: bool) -> str:
-    return "yes" if x else "no"
 
 def clamp(n: int, lo: int, hi: int) -> int:
     return max(lo, min(hi, n))
@@ -99,7 +104,6 @@ def check_system_info() -> CheckResult:
     hostname = socket.gethostname()
     evidence["hostname"] = hostname
 
-    # OS release info
     os_release = {}
     os_release_path = Path("/etc/os-release")
     if os_release_path.exists():
@@ -114,7 +118,6 @@ def check_system_info() -> CheckResult:
     evidence["machine"] = platform.machine()
     evidence["python"] = platform.python_version()
 
-    # Uptime
     uptime_seconds = None
     proc_uptime = Path("/proc/uptime")
     if proc_uptime.exists():
@@ -145,54 +148,50 @@ def check_firewall() -> CheckResult:
     ufw_path = shutil.which("ufw")
     firewall_cmd = shutil.which("firewall-cmd")
 
-    # UFW (Ubuntu/Debian common)
     if ufw_path:
         rc, out, err = run_cmd(["ufw", "status"], timeout=10)
         evidence["ufw_rc"] = rc
         evidence["ufw_out"] = out
         evidence["ufw_err"] = err
 
-        # "Status: active" or "inactive"
         m = re.search(r"Status:\s+(active|inactive)", out, re.IGNORECASE)
         if m:
             status = m.group(1).lower()
+            evidence["firewall_product"] = "ufw"
+            evidence["firewall_state"] = status
             findings.append(f"ufw status: {status}")
             if status != "active":
                 recs.append("Enable the firewall: sudo ufw enable")
-                recs.append("Add only necessary allow rules (e.g., SSH) and keep defaults restrictive.")
-                return warn(
-                    findings=findings,
-                    evidence=evidence,
-                    recs=recs
-                )
+                recs.append("Allow only necessary inbound ports (e.g., SSH) and keep defaults restrictive.")
+                return warn(findings=findings, evidence=evidence, recs=recs)
             return ok(findings=findings, evidence=evidence)
 
-        # If ufw exists but output is weird
         findings.append("ufw detected, but status could not be parsed.")
         recs.append("Check firewall manually: sudo ufw status verbose")
         return warn(findings=findings, evidence=evidence, recs=recs)
 
-    # firewalld (RHEL/Fedora common)
     if firewall_cmd:
         rc_state, out_state, err_state = run_cmd(["firewall-cmd", "--state"], timeout=10)
         evidence["firewalld_state_rc"] = rc_state
         evidence["firewalld_state_out"] = out_state
         evidence["firewalld_state_err"] = err_state
 
+        evidence["firewall_product"] = "firewalld"
         if rc_state == 0:
-            # out_state is typically "running"
+            state = out_state.strip().lower()
+            evidence["firewall_state"] = state
             findings.append(f"firewalld state: {out_state}")
-            if out_state.strip().lower() != "running":
+            if state != "running":
                 recs.append("Enable firewalld: sudo systemctl enable --now firewalld")
                 return warn(findings=findings, evidence=evidence, recs=recs)
             return ok(findings=findings, evidence=evidence)
 
-        # If command exists but not running
+        evidence["firewall_state"] = "unknown"
         findings.append("firewall-cmd detected, but firewalld may not be running.")
         recs.append("Start/enable firewalld: sudo systemctl enable --now firewalld")
         return warn(findings=findings, evidence=evidence, recs=recs)
 
-    # Fallback: best-effort check for iptables/nft rules present
+    # Fallback: nft/iptables presence
     nft = shutil.which("nft")
     iptables = shutil.which("iptables")
 
@@ -202,8 +201,10 @@ def check_firewall() -> CheckResult:
         evidence["nft_err"] = err
         evidence["nft_ruleset_snip"] = out[:2000]
         if rc == 0 and out.strip():
-            findings.append("nftables ruleset present (cannot confirm ‘on/off’ policy reliably).")
-            recs.append("If you expect a host firewall, verify default drop policies for inbound traffic.")
+            evidence["firewall_product"] = "nftables"
+            evidence["firewall_state"] = "rules_present"
+            findings.append("nftables ruleset present (cannot confirm strict inbound policy reliably).")
+            recs.append("Verify default drop policies for inbound traffic if you rely on host firewalling.")
             return warn(findings=findings, evidence=evidence, recs=recs)
 
     if iptables:
@@ -212,17 +213,20 @@ def check_firewall() -> CheckResult:
         evidence["iptables_err"] = err
         evidence["iptables_rules_snip"] = out[:2000]
         if rc == 0 and out.strip():
-            findings.append("iptables rules present (cannot confirm ‘on/off’ policy reliably).")
+            evidence["firewall_product"] = "iptables"
+            evidence["firewall_state"] = "rules_present"
+            findings.append("iptables rules present (cannot confirm strict inbound policy reliably).")
             recs.append("Verify inbound filtering and default policies: iptables -L -n -v")
             return warn(findings=findings, evidence=evidence, recs=recs)
 
+    evidence["firewall_product"] = "unknown"
+    evidence["firewall_state"] = "unknown"
     findings.append("No ufw/firewalld detected. Host firewall status unknown.")
     recs.append("Install and enable a host firewall (ufw or firewalld) and restrict inbound ports.")
     return warn(findings=findings, evidence=evidence, recs=recs)
 
 
 def parse_group_file() -> Dict[str, List[str]]:
-    """Parse /etc/group into {groupname: [members]}."""
     groups: Dict[str, List[str]] = {}
     p = Path("/etc/group")
     if not can_read(p):
@@ -239,7 +243,6 @@ def parse_group_file() -> Dict[str, List[str]]:
     return groups
 
 def parse_passwd_uid0_users() -> List[str]:
-    """Users with UID 0 from /etc/passwd (root-like)."""
     p = Path("/etc/passwd")
     if not can_read(p):
         return []
@@ -274,8 +277,8 @@ def check_users_privileges() -> CheckResult:
     groups = parse_group_file()
     sudo_members = groups.get("sudo", [])
     wheel_members = groups.get("wheel", [])
-    evidence["sudo_group_members"] = sudo_members
-    evidence["wheel_group_members"] = wheel_members
+    evidence["sudo_group_members"] = sorted(set(sudo_members))
+    evidence["wheel_group_members"] = sorted(set(wheel_members))
 
     if sudo_members:
         findings.append(f"sudo group members: {', '.join(sorted(set(sudo_members)))}")
@@ -285,7 +288,6 @@ def check_users_privileges() -> CheckResult:
     if not sudo_members and not wheel_members:
         findings.append("No sudo/wheel group members found (or groups not present).")
 
-    # Optional: empty password detection (requires root to read /etc/shadow)
     shadow = Path("/etc/shadow")
     if not can_read(shadow):
         evidence["shadow_readable"] = False
@@ -302,7 +304,6 @@ def check_users_privileges() -> CheckResult:
             if len(parts) >= 2:
                 user = parts[0]
                 pw_field = parts[1]
-                # Empty field means no password set (dangerous). "!" or "*" typically locked.
                 if pw_field == "":
                     empty_pw_users.append(user)
     except Exception as e:
@@ -322,6 +323,56 @@ def check_users_privileges() -> CheckResult:
     return ok(findings=findings, evidence=evidence)
 
 
+def extract_listening_signature(ss_output: str) -> List[Dict[str, str]]:
+    """
+    Turn `ss -tulpen` output into a stable-ish signature list:
+    [{proto, local, port, process}, ...]
+    Not perfect parsing, but good enough for "what changed" diffs.
+    """
+    sig: List[Dict[str, str]] = []
+    lines = ss_output.splitlines()
+    if not lines:
+        return sig
+
+    # Skip header line
+    for line in lines[1:]:
+        if not line.strip():
+            continue
+        # split loosely (ss output is column-ish but varies)
+        parts = re.split(r"\s+", line.strip())
+        if len(parts) < 5:
+            continue
+        proto = parts[0]
+        # Usually local address:port appears around index 4, but can vary. We'll search token that contains ":" and isn't "users:"
+        local_token = None
+        for tok in parts:
+            if ":" in tok and "users:" not in tok and "timer:" not in tok:
+                local_token = tok
+                break
+        if not local_token:
+            continue
+
+        # Port = after last ":" (works for IPv4, wildcard, and many IPv6 bracket formats)
+        port = local_token.split(":")[-1].strip("[]")
+
+        # Process info often appears at end like users:(("sshd",pid=123,fd=3))
+        proc = ""
+        m = re.search(r'users:\(\("([^"]+)"', line)
+        if m:
+            proc = m.group(1)
+
+        sig.append({"proto": proto, "local": local_token, "port": port, "process": proc})
+
+    # Deduplicate
+    uniq = []
+    seen = set()
+    for item in sig:
+        key = (item["proto"], item["local"], item["port"], item["process"])
+        if key not in seen:
+            seen.add(key)
+            uniq.append(item)
+    return uniq
+
 def check_listening_ports() -> CheckResult:
     evidence: Dict[str, Any] = {}
     findings: List[str] = []
@@ -331,13 +382,11 @@ def check_listening_ports() -> CheckResult:
     if not ss:
         return skipped("Listening ports: SKIPPED (ss not installed).")
 
-    # ss -tulpen shows listening TCP/UDP, processes, users, etc.
     rc, out, err = run_cmd(["ss", "-tulpen"], timeout=10)
     evidence["ss_rc"] = rc
     evidence["ss_err"] = err
 
     if rc != 0:
-        # without sudo it may hide process info; but should still run
         findings.append("Could not run 'ss -tulpen' successfully.")
         recs.append("Try running with sudo for full port->process mapping.")
         return warn(findings=findings, evidence=evidence, recs=recs)
@@ -345,30 +394,25 @@ def check_listening_ports() -> CheckResult:
     lines = out.splitlines()
     evidence["ss_output_snip"] = "\n".join(lines[:80])
 
-    # Basic extraction: list ports that are listening on 0.0.0.0 or [::]
-    listening = []
-    for line in lines[1:]:
-        # Example Local Address:Port in column; find ":<port>"
-        # We'll do a loose parse:
-        if "LISTEN" in line or "UNCONN" in line:
-            listening.append(line)
+    signature = extract_listening_signature(out)
+    evidence["listening_signature"] = signature
 
-    findings.append(f"Listening entries found: {len(listening)}")
+    # basic count
+    findings.append(f"Listening entries found: {len(signature)}")
 
-    # Heuristic: warn if common risky services are listening on all interfaces
     risky_ports = {"22": "SSH", "23": "Telnet", "3389": "RDP", "3306": "MySQL", "5432": "PostgreSQL", "6379": "Redis"}
     exposed = []
-    for line in listening:
-        # find :port at end of local addr token. We'll just search for :<port>
+    for item in signature:
         for port, name in risky_ports.items():
-            if re.search(rf":{re.escape(port)}\b", line):
-                # check if bound to 0.0.0.0 or [::] or *:
-                if "0.0.0.0" in line or "[::]" in line or "*:" in line:
+            if item.get("port") == port:
+                local = item.get("local", "")
+                # exposed on all interfaces heuristics
+                if "0.0.0.0" in local or "[::]" in local or "*:" in local:
                     exposed.append(f"{name} on port {port} appears exposed on all interfaces")
     if exposed:
         findings.extend(exposed)
         recs.append("Restrict services to localhost or trusted networks; close ports not required.")
-        recs.append("Confirm firewall rules match your intended exposure.")
+        recs.append("Confirm firewall rules match intended exposure.")
         return warn(findings=findings, evidence=evidence, recs=recs)
 
     return ok(findings=findings, evidence=evidence, recs=recs)
@@ -380,22 +424,17 @@ def find_auth_logs() -> List[Path]:
         Path("/var/log/secure"),
     ]
     existing = [p for p in candidates if p.exists()]
-    # include a couple rotated logs too
     rotated = []
     for base in existing:
         for pat in [str(base) + ".*", str(base) + ".*.gz", str(base) + ".gz"]:
             rotated.extend(sorted(Path(base.parent).glob(Path(pat).name)))
-    # dedupe while preserving order
     all_logs = []
     for p in existing + rotated:
         if p not in all_logs and p.exists():
             all_logs.append(p)
-    return all_logs[:8]  # cap
+    return all_logs[:8]
 
 def iter_log_lines(paths: List[Path], max_lines: int = 200_000) -> Tuple[List[str], List[str]]:
-    """
-    Returns (lines, notes). Best-effort reading; capped.
-    """
     lines: List[str] = []
     notes: List[str] = []
     for p in paths:
@@ -426,9 +465,6 @@ def iter_log_lines(paths: List[Path], max_lines: int = 200_000) -> Tuple[List[st
     return lines, notes
 
 def parse_since(s: str) -> dt.timedelta:
-    """
-    Parse simple durations: "24h", "7d", "60m"
-    """
     s = s.strip().lower()
     m = re.fullmatch(r"(\d+)\s*([mhd])", s)
     if not m:
@@ -444,10 +480,6 @@ def parse_since(s: str) -> dt.timedelta:
 MONTHS = {m: i for i, m in enumerate(["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"], start=1)}
 
 def try_parse_syslog_timestamp(line: str, year: int) -> Optional[dt.datetime]:
-    """
-    syslog format: 'Mar  2 10:15:33 host ...'
-    We'll parse month/day/time; assume local tz and given year.
-    """
     m = re.match(r"^([A-Z][a-z]{2})\s+(\d{1,2})\s+(\d{2}):(\d{2}):(\d{2})\s+", line)
     if not m:
         return None
@@ -457,7 +489,6 @@ def try_parse_syslog_timestamp(line: str, year: int) -> Optional[dt.datetime]:
     day = int(m.group(2))
     hh, mm, ss = int(m.group(3)), int(m.group(4)), int(m.group(5))
     try:
-        # local tz
         tz = dt.datetime.now().astimezone().tzinfo
         return dt.datetime(year, mon, day, hh, mm, ss, tzinfo=tz)
     except Exception:
@@ -477,7 +508,6 @@ def check_auth_logs(since: Optional[str]) -> CheckResult:
     evidence["log_read_notes"] = notes
     evidence["lines_read"] = len(lines)
 
-    # Apply "since" filter based on parsed syslog timestamps (best-effort)
     if since:
         try:
             delta = parse_since(since)
@@ -490,7 +520,6 @@ def check_auth_logs(since: Optional[str]) -> CheckResult:
         for line in lines:
             ts = try_parse_syslog_timestamp(line, year)
             if ts is None:
-                # keep lines we can't timestamp (so we don't hide evidence)
                 filtered.append(line)
             else:
                 if ts >= cutoff:
@@ -500,14 +529,11 @@ def check_auth_logs(since: Optional[str]) -> CheckResult:
         evidence["lines_after_since"] = len(filtered)
         lines = filtered
 
-    # Patterns
     failed_login = 0
     ssh_failed = 0
     invalid_user = 0
     sudo_uses = 0
     useradd_events = 0
-
-    # crude brute-force: count failures per IP
     fail_by_ip: Dict[str, int] = {}
 
     ip_re = re.compile(r"(?:\d{1,3}\.){3}\d{1,3}")
@@ -531,12 +557,10 @@ def check_auth_logs(since: Optional[str]) -> CheckResult:
                 ip = ipm.group(0)
                 fail_by_ip[ip] = fail_by_ip.get(ip, 0) + 1
 
-        # sudo usage (varies by distro)
         if " sudo:" in low or "sudo[" in low:
             if "command=" in low or "session opened" in low or "session closed" in low:
                 sudo_uses += 1
 
-        # user creation events
         if "useradd" in low or "new user:" in low:
             useradd_events += 1
 
@@ -548,7 +572,6 @@ def check_auth_logs(since: Optional[str]) -> CheckResult:
         "useradd_events": useradd_events,
     }
 
-    # Findings and heuristics
     findings.append(f"Failed logins (all): {failed_login}")
     findings.append(f"SSH failed logins: {ssh_failed}")
     findings.append(f"Invalid SSH users: {invalid_user}")
@@ -560,7 +583,6 @@ def check_auth_logs(since: Optional[str]) -> CheckResult:
         evidence["top_fail_ips"] = top_ips
         findings.append("Top source IPs for failures: " + ", ".join([f"{ip}({cnt})" for ip, cnt in top_ips]))
 
-    # classify
     warn_hits = 0
     if failed_login >= 25:
         warn_hits += 1
@@ -581,20 +603,14 @@ def check_auth_logs(since: Optional[str]) -> CheckResult:
 
 
 # ----------------------------
-# Risk scoring & reporting
+# Risk scoring, baseline compare, reporting
 # ----------------------------
 
 def score_from_checks(checks: Dict[str, CheckResult]) -> Dict[str, Any]:
-    """
-    Simple scoring:
-    OK = 0, WARN = 10, FAIL = 25, SKIPPED = 5
-    Clamp 0..100
-    """
     weights = {"OK": 0, "WARN": 10, "FAIL": 25, "SKIPPED": 5}
     total = 0
     for cr in checks.values():
         total += weights.get(cr.status, 10)
-
     score = clamp(total, 0, 100)
 
     if score <= 10:
@@ -608,6 +624,123 @@ def score_from_checks(checks: Dict[str, CheckResult]) -> Dict[str, Any]:
 
     return {"risk_score": score, "risk_level": level}
 
+def check_to_dict(cr: CheckResult) -> Dict[str, Any]:
+    return {
+        "status": cr.status,
+        "findings": cr.findings,
+        "evidence": cr.evidence,
+        "recommendations": cr.recommendations,
+    }
+
+def load_json(path: str) -> Dict[str, Any]:
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+def set_diff(a: List[Any], b: List[Any]) -> Dict[str, List[Any]]:
+    sa = set(json.dumps(x, sort_keys=True) for x in a)
+    sb = set(json.dumps(x, sort_keys=True) for x in b)
+    added = [json.loads(x) for x in sorted(sb - sa)]
+    removed = [json.loads(x) for x in sorted(sa - sb)]
+    return {"added": added, "removed": removed}
+
+def compare_reports(baseline: Dict[str, Any], current: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Produce a focused diff that is meaningful for defenders.
+    """
+    diff: Dict[str, Any] = {
+        "baseline_timestamp": baseline.get("timestamp"),
+        "current_timestamp": current.get("timestamp"),
+        "changes": []
+    }
+
+    b_checks = baseline.get("checks", {})
+    c_checks = current.get("checks", {})
+
+    # 1) status changes per check
+    for name in sorted(set(b_checks.keys()) | set(c_checks.keys())):
+        b_status = (b_checks.get(name) or {}).get("status")
+        c_status = (c_checks.get(name) or {}).get("status")
+        if b_status != c_status:
+            diff["changes"].append({
+                "type": "status_change",
+                "check": name,
+                "from": b_status,
+                "to": c_status
+            })
+
+    # 2) firewall state changes (if present)
+    try:
+        b_fw = b_checks.get("firewall", {}).get("evidence", {})
+        c_fw = c_checks.get("firewall", {}).get("evidence", {})
+        b_state = (b_fw.get("firewall_product"), b_fw.get("firewall_state"))
+        c_state = (c_fw.get("firewall_product"), c_fw.get("firewall_state"))
+        if b_state != c_state:
+            diff["changes"].append({
+                "type": "firewall_state_change",
+                "from": {"product": b_state[0], "state": b_state[1]},
+                "to": {"product": c_state[0], "state": c_state[1]},
+            })
+    except Exception:
+        pass
+
+    # 3) privileged users changes
+    try:
+        b_u = b_checks.get("users_privileges", {}).get("evidence", {})
+        c_u = c_checks.get("users_privileges", {}).get("evidence", {})
+
+        for key in ["uid0_users", "sudo_group_members", "wheel_group_members", "empty_password_users"]:
+            b_list = b_u.get(key, []) or []
+            c_list = c_u.get(key, []) or []
+            if sorted(b_list) != sorted(c_list):
+                diff["changes"].append({
+                    "type": "list_change",
+                    "area": "users_privileges",
+                    "field": key,
+                    "from": sorted(b_list),
+                    "to": sorted(c_list),
+                })
+    except Exception:
+        pass
+
+    # 4) listening ports changes (signature)
+    try:
+        b_lp = b_checks.get("listening_ports", {}).get("evidence", {}).get("listening_signature", []) or []
+        c_lp = c_checks.get("listening_ports", {}).get("evidence", {}).get("listening_signature", []) or []
+        sdiff = set_diff(b_lp, c_lp)
+        if sdiff["added"] or sdiff["removed"]:
+            diff["changes"].append({
+                "type": "listening_ports_change",
+                "added": sdiff["added"],
+                "removed": sdiff["removed"],
+            })
+    except Exception:
+        pass
+
+    # 5) auth log counts changes
+    try:
+        b_cnt = b_checks.get("auth_log_triage", {}).get("evidence", {}).get("counts", {}) or {}
+        c_cnt = c_checks.get("auth_log_triage", {}).get("evidence", {}).get("counts", {}) or {}
+        # only show differences
+        keys = sorted(set(b_cnt.keys()) | set(c_cnt.keys()))
+        changed = {}
+        for k in keys:
+            if b_cnt.get(k) != c_cnt.get(k):
+                changed[k] = {"from": b_cnt.get(k, 0), "to": c_cnt.get(k, 0)}
+        if changed:
+            diff["changes"].append({"type": "auth_counts_change", "changed": changed})
+    except Exception:
+        pass
+
+    # 6) risk change
+    b_risk = baseline.get("risk", {})
+    c_risk = current.get("risk", {})
+    if b_risk.get("risk_score") != c_risk.get("risk_score") or b_risk.get("risk_level") != c_risk.get("risk_level"):
+        diff["changes"].append({
+            "type": "risk_change",
+            "from": b_risk,
+            "to": c_risk
+        })
+
+    return diff
 
 def print_summary(report: Dict[str, Any]) -> None:
     print("\n=== DefendCheck Summary ===")
@@ -630,14 +763,48 @@ def print_summary(report: Dict[str, Any]) -> None:
                 print(f"    * {r}")
         print("")
 
+def print_baseline_diff(diff: Dict[str, Any]) -> None:
+    print("\n=== Baseline Compare ===")
+    print(f"Baseline: {diff.get('baseline_timestamp')}")
+    print(f"Current : {diff.get('current_timestamp')}")
+    changes = diff.get("changes", [])
 
-def check_to_dict(cr: CheckResult) -> Dict[str, Any]:
-    return {
-        "status": cr.status,
-        "findings": cr.findings,
-        "evidence": cr.evidence,
-        "recommendations": cr.recommendations,
-    }
+    if not changes:
+        print("No changes detected in tracked fields.")
+        return
+
+    for ch in changes:
+        t = ch.get("type")
+        if t == "status_change":
+            print(f"- STATUS: {ch.get('check')} {ch.get('from')} -> {ch.get('to')}")
+        elif t == "firewall_state_change":
+            f = ch.get("from", {})
+            to = ch.get("to", {})
+            print(f"- FIREWALL: {f.get('product')}({f.get('state')}) -> {to.get('product')}({to.get('state')})")
+        elif t == "list_change":
+            print(f"- USERS: {ch.get('field')} changed")
+            print(f"  from: {ch.get('from')}")
+            print(f"  to  : {ch.get('to')}")
+        elif t == "listening_ports_change":
+            added = ch.get("added", [])
+            removed = ch.get("removed", [])
+            print(f"- PORTS: listening services changed")
+            if added:
+                print("  added:")
+                for a in added[:20]:
+                    print(f"    + {a}")
+            if removed:
+                print("  removed:")
+                for r in removed[:20]:
+                    print(f"    - {r}")
+        elif t == "auth_counts_change":
+            print("- LOGS: auth-related counts changed")
+            for k, v in ch.get("changed", {}).items():
+                print(f"  {k}: {v.get('from')} -> {v.get('to')}")
+        elif t == "risk_change":
+            print(f"- RISK: {ch.get('from')} -> {ch.get('to')}")
+        else:
+            print(f"- CHANGE: {ch}")
 
 
 # ----------------------------
@@ -645,10 +812,14 @@ def check_to_dict(cr: CheckResult) -> Dict[str, Any]:
 # ----------------------------
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Tier-1 defensive audit script (Linux).")
+    ap = argparse.ArgumentParser(description="Tier-1 defensive audit script (Linux) with baseline compare.")
     ap.add_argument("--json", dest="json_path", default=None, help="Write full JSON report to this path.")
     ap.add_argument("--summary", action="store_true", help="Print a human-readable summary.")
     ap.add_argument("--since", default=None, help="Only focus log triage on recent window: 60m, 24h, 7d (best-effort).")
+
+    ap.add_argument("--save-baseline", default=None, help="Save this run's report as a baseline JSON.")
+    ap.add_argument("--baseline", default=None, help="Compare this run against a baseline JSON.")
+
     args = ap.parse_args()
 
     checks: Dict[str, CheckResult] = {}
@@ -660,7 +831,7 @@ def main() -> int:
 
     report: Dict[str, Any] = {
         "tool": "defendcheck",
-        "version": "1.0",
+        "version": "1.1",
         "timestamp": now_iso_local(),
         "host": socket.gethostname(),
         "is_root": is_root(),
@@ -668,18 +839,42 @@ def main() -> int:
     }
     report["risk"] = score_from_checks(checks)
 
+    # Baseline compare (optional)
+    if args.baseline:
+        try:
+            baseline = load_json(args.baseline)
+            diff = compare_reports(baseline, report)
+            report["baseline_compare"] = diff
+        except Exception as e:
+            report["baseline_compare_error"] = str(e)
+
+    # Save baseline (optional)
+    if args.save_baseline:
+        try:
+            Path(args.save_baseline).write_text(json.dumps(report, indent=2), encoding="utf-8")
+            print(f"Baseline saved to: {args.save_baseline}")
+        except Exception as e:
+            print(f"Failed to save baseline to {args.save_baseline}: {e}")
+
+    # Write JSON report (optional)
     if args.json_path:
         try:
             Path(args.json_path).write_text(json.dumps(report, indent=2), encoding="utf-8")
-            if args.summary:
-                print(f"JSON report written to: {args.json_path}")
+            print(f"JSON report written to: {args.json_path}")
         except Exception as e:
             print(f"Failed to write JSON report to {args.json_path}: {e}")
 
-    if args.summary or not args.json_path:
+    # Print summary by default if requested or if no output file was set
+    if args.summary or (not args.json_path and not args.save_baseline):
         print_summary(report)
 
-    # exit code: 0 if nothing FAIL, else 2
+    # Print diff if baseline compare happened
+    if args.baseline and "baseline_compare" in report:
+        print_baseline_diff(report["baseline_compare"])
+    elif args.baseline and "baseline_compare_error" in report:
+        print("\n=== Baseline Compare ===")
+        print(f"Error comparing baseline: {report['baseline_compare_error']}")
+
     if any(cr.status == "FAIL" for cr in checks.values()):
         return 2
     return 0
